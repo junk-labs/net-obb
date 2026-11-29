@@ -1,0 +1,3 @@
+tests/.venv/
+tests/keys/
+tests/.pytest_cache/

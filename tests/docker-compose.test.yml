@@ -1,0 +1,44 @@
+services:
+  oob-gateway:
+    build: ..
+    ports:
+      - "8443:443"
+    environment:
+      HOST_NAMES: "localhost"
+      TLS_MODE: "internal"
+      BASIC_AUTH_USER: "admin"
+      BASIC_AUTH_PASS: "TestPassword123!"
+    volumes:
+      - ./endpoints.test.conf:/etc/oob/endpoints.conf:ro
+      - ./keys/id_ed25519:/root/.ssh/id_ed25519:ro
+      # CI ではデフォルトの /dev/null が使われ、実機検証時は環境変数で /dev/tnt0 等を渡す
+    devices:
+      - "${SERIAL_DEV_0:-/dev/null}:/dev/ttyS0"
+      - "${SERIAL_DEV_1:-/dev/null}:/dev/ttyUSB0"
+    depends_on:
+      - mock-target
+
+  mock-target:
+    image: alpine:latest
+    volumes:
+      - ./keys/id_ed25519.pub:/tmp/authorized_keys:ro
+      - ./mock_server.py:/tmp/mock_server.py:ro
+    command: >
+      sh -c "
+        apk add --no-cache openssh busybox-extras python3 openssl &&
+        ssh-keygen -A &&
+        mkdir -p /root/.ssh /home/admin/.ssh &&
+        adduser -D admin &&
+        cp /tmp/authorized_keys /root/.ssh/authorized_keys &&
+        cp /tmp/authorized_keys /home/admin/.ssh/authorized_keys &&
+        chmod 700 /root/.ssh /home/admin/.ssh &&
+        chmod 600 /root/.ssh/authorized_keys /home/admin/.ssh/authorized_keys &&
+        chown -R admin:admin /home/admin/.ssh &&
+        sed -i 's/#PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config &&
+        /usr/sbin/sshd -p 22 &&
+        /usr/sbin/sshd -p 2222 &&
+        telnetd -l /bin/sh &&
+        openssl req -x509 -newkey rsa:2048 -keyout /tmp/key.pem -out /tmp/cert.pem -days 1 -nodes -subj '/CN=mock-target' &&
+        python3 /tmp/mock_server.py
+      "
+      

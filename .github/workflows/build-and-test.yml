@@ -1,0 +1,115 @@
+name: Daily Build, Test, and Push to GHCR
+
+on:
+  schedule:
+    # 毎日 日本時間 04:00 (UTC 19:00) に自動実行
+    - cron: '0 19 * * *'
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch: # 手動で今すぐ実行したいとき用
+
+env:
+  REGISTRY: ghcr.io
+  # リポジトリ名が自動で小文字で入ります
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  # ==========================================
+  # 1. E2E テストジョブ (既存の共通スクリプトを実行)
+  # ==========================================
+  e2e-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y socat
+
+      - name: Setup Python & Playwright
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "tests/requirements.txt"
+
+      - name: Install Python test dependencies
+        run: |
+          pip install -r tests/requirements.txt
+          playwright install chromium
+
+      - name: Run E2E Test Suite
+        run: bash ./tests/run-tests.sh
+
+  # ==========================================
+  # 2. ビルド＆GHCRプッシュ (テスト成功時のみ実行)
+  # ==========================================
+  build-and-push:
+    needs: e2e-test
+    # PR時はプッシュせず、定期実行・mainへのpush・手動実行のときだけプッシュ
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # GHCR への書き込み権限
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Generate version tag (vYYYYMMDD-run_number)
+        id: version
+        run: |
+          DATE_JST=$(TZ='Asia/Tokyo' date +'%Y%m%d')
+          TAG="v${DATE_JST}-${{ github.run_number }}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Generated tag: ${TAG}"
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          # マルチアーキテクチャ対応（ラズパイ等のARM64と通常のx86_64の両方で使えるようにする場合）
+          # ビルド時間を短縮したい場合は platforms 行を削除してください
+          platforms: linux/amd64,linux/arm64
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.tag }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # ==========================================
+      # 3. 古いイメージのクリーンアップ (直近10件を保持)
+      # ==========================================
+      - name: Delete old GHCR image versions
+        uses: actions/delete-package-versions@v5
+        with:
+          package-name: ${{ github.event.repository.name }}
+          package-type: 'container'
+          min-versions-to-keep: 20
+          delete-only-untagged-versions: 'false'
+
+  keep-alive:
+    needs: build-and-push
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Update heartbeat tag
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@github.com"
+          git tag -f heartbeat
+          git push -f origin heartbeat

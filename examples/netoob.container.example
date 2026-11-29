@@ -1,0 +1,44 @@
+# ==============================================================================
+# NetOOB — Rootful Podman Quadlet Example (UNSUPPORTED / NO WARRANTY)
+# Place at: /etc/containers/systemd/netoob.container
+# Apply:    sudo systemctl daemon-reload && sudo systemctl start netoob
+# ==============================================================================
+
+[Unit]
+Description=NetOOB — Lightweight Out-of-Band Web Console
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+Image=ghcr.io/<your-username>/<repo-name>:latest
+ContainerName=netoob
+
+# ポート公開 (TLS_MODE=acme または off の場合は PublishPort=80:80 も追加)
+PublishPort=443:443
+
+# シリアルデバイスのパススルー（不要な場合は削除可）
+AddDevice=/dev/ttyS0:/dev/ttyS0
+AddDevice=/dev/ttyUSB0:/dev/ttyUSB0
+
+# 環境変数
+Environment=HOST_NAMES=192.168.1.250,oob.local
+Environment=TLS_MODE=internal
+Environment=BASIC_AUTH_USER=admin
+Environment=BASIC_AUTH_PASS=ChangeThisStrongPassword!
+Environment=SERIAL_PORTS=/dev/ttyS0:115200
+
+# 永続ボリュームと設定ファイルのマウント
+Volume=netoob_caddy_data:/data
+Volume=netoob_caddy_config:/config
+Volume=/etc/oob/endpoints.conf:/etc/oob/endpoints.conf:ro
+
+# 20分以上通信がない場合などの暴走防止やリソース保護（任意）
+# MemoryMax=256M
+
+[Service]
+Restart=always
+RestartSec=5
+TimeoutStartSec=90
+
+[Install]
+WantedBy=multi-user.target

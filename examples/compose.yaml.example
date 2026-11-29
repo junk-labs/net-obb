@@ -1,0 +1,35 @@
+services:
+  oob-gateway:
+    image: ghcr.io/junk-labs/net-obb:latest
+    container_name: pocket-oob
+    restart: unless-stopped
+    ports:
+      - "443:443"
+      # - "80:80" # TLS_MODE=acme または off の場合に有効化
+    # シリアル機器を使わない場合は devices セクションごと削除・コメントアウト可
+    devices:
+      - "/dev/ttyS0:/dev/ttyS0"
+      - "/dev/ttyUSB0:/dev/ttyUSB0"
+    environment:
+      HOST_NAMES: "192.168.1.250,oob.local"
+      TLS_MODE: "internal" # internal (自己署名) / acme / off
+      BASIC_AUTH_USER: "admin"
+      BASIC_AUTH_PASS: "ChangeThisStrongPassword!"
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+      # エンドポイント定義ファイル（SSH / Telnet / Serial / Command）
+      - ./endpoints.conf:/etc/oob/endpoints.conf:ro
+      # SSH踏み台として秘密鍵を使う場合はマウント（読み取り専用）
+      # - ~/.ssh/id_ed25519:/root/.ssh/id_ed25519:ro
+      # 独自証明書やカスタムCaddy設定を使う場合
+      # - ./custom.Caddyfile:/etc/caddy/Caddyfile:ro
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "2"
+
+volumes:
+  caddy_data:
+  caddy_config:

@@ -1,0 +1,25 @@
+# ==============================================================================
+# NetOOB Endpoints Configuration (Tab-Separated Values / TSV)
+# Format: <type>	<url_path>	<target_or_command>	<mode: rw|ro>	<display_label>
+# Note: Multiple consecutive tabs are allowed for visual alignment.
+# ==============================================================================
+
+# 1. Serial Consoles (via ser2net)
+serial	core-sw01	/dev/ttyS0:115200	rw	Core Switch 01 (Serial)
+serial	ups-mon		/dev/ttyUSB0:2400n81	ro	Rack UPS Monitor (Read-Only)
+
+# 2. SSH Bastion Targets
+ssh	pve-node01	root@192.168.1.10	rw	Proxmox Node 01 (SSH)
+ssh	nas-box		admin@192.168.1.20:2222	rw	Backup NAS (SSH)
+
+# 3. Telnet Targets
+telnet	legacy-pdu	192.168.1.254:23	rw	Rack PDU (Telnet)
+
+# 4. Simple HTTP/HTTPS Reverse Proxy (Subpath stripping + ignores upstream self-signed TLS)
+#    Note: Does NOT rewrite HTML/JS body paths. Apps with hardcoded root paths ('/api/...') may break.
+web	router-ui	http://192.168.1.1		rw	Core Router Web UI
+web	bmc-srv01	https://192.168.1.50		rw	Server 01 BMC / iLO (Self-Signed TLS Ignored)
+web	ups-web		http://192.168.1.60:8080	ro	UPS Network Card (GET/HEAD only)
+
+# 5. Arbitrary Local Commands (Pipes '|' can be used safely!)
+cmd	local-shell	/bin/bash		rw	Gateway Local Shell
