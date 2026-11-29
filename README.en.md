@@ -14,6 +14,8 @@ When a core switch hangs or a BGP session drops, you need a rock-solid "last res
 * **Speaks every network gear protocol**: Connects to modern boxes via SSH, legacy switches/PDUs via Telnet, and bricked routers via hardware Serial (`ser2net`)—all from one browser tab.
 * **Runs on tiny hardware**: Lightweight enough for an old Raspberry Pi, NanoPi, or repurposed thin client sitting in your rack.
 
+<img width="2977" height="1770" alt="{57E30FD8-C093-45A0-BEA3-A0651302120B}" src="https://github.com/user-attachments/assets/ef21c9f1-b33b-4d06-8562-986af83404d8" />
+
 ---
 
 ## Philosophy & Non-Goals
