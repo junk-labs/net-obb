@@ -79,6 +79,7 @@ jobs:
         with:
           context: .
           push: true
+          pull: true
           # マルチアーキテクチャ対応（ラズパイ等のARM64と通常のx86_64の両方で使えるようにする場合）
           # ビルド時間を短縮したい場合は platforms 行を削除してください
           platforms: linux/amd64,linux/arm64
