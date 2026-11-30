@@ -1,6 +1,7 @@
 services:
   oob-gateway:
     build: ..
+    image: ${IMAGE_NAME:-net-oob}:test
     ports:
       - "8443:443"
     environment:
