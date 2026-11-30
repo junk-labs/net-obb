@@ -7,7 +7,8 @@ FROM debian:forky-slim
 ENV DEBIAN_FRONTEND=noninteractive
 
 # 各種プロトコル用の最小限クライアントを導入
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# 1日1回ローリングリリース前提でビルドされるサーバー用コンテナなので確実に上流のパッチを取り込む
+RUN apt-get update && apt-get upgrade -y --no-install-recommends && apt-get install -y --no-install-recommends \
     ser2net \
     ttyd \
     telnet \

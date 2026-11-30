@@ -23,8 +23,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y socat
+      - name: Build image for E2E & warm cache
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          pull: true
+          tags: ${{ env.IMAGE_NAME }}:test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
       - name: Setup Python & Playwright
         uses: actions/setup-python@v5
@@ -79,6 +86,7 @@ jobs:
         with:
           context: .
           push: true
+          pull: true
           # マルチアーキテクチャ対応（ラズパイ等のARM64と通常のx86_64の両方で使えるようにする場合）
           # ビルド時間を短縮したい場合は platforms 行を削除してください
           platforms: linux/amd64,linux/arm64

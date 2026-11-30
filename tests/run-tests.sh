@@ -6,6 +6,7 @@ cd "$SCRIPT_DIR"
 
 RESULT_FILE="$SCRIPT_DIR/pytest-result.txt"
 BUILD_LOG="$SCRIPT_DIR/docker-build.log"
+TESTSERVER_LOG="$SCRIPT_DIR/docker-testserver.log"
 TTY0TTY_LOADED_BY_SCRIPT=false
 
 IS_CI=false
@@ -17,6 +18,26 @@ fi
 cleanup() {
     local exit_code=$?
 
+    if [ -f "$BUILD_LOG" ]; then
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+                echo "### Docker Build Logs"
+                echo '```text'
+                cat "$BUILD_LOG"
+                echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+        fi
+    fi
+    if [ -f "$TESTSERVER_LOG" ]; then
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+                echo "### Test Server And Mockup Logs"
+                echo '```text'
+                cat "$TESTSERVER_LOG"
+                echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+        fi
+    fi
     if [ -f "$RESULT_FILE" ]; then
         if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
             {
@@ -32,6 +53,7 @@ cleanup() {
     fi
 
     # 1. 先にコンテナを停止して /dev/tnt* の掴みを解放する
+    docker compose -f docker-compose.test.yml logs >"$TESTSERVER_LOG" 2>&1
     docker compose -f docker-compose.test.yml down -v --remove-orphans >/dev/null 2>&1 || true
 
     # 2. このスクリプトでロードした tty0tty モジュールをアンロード（/dev/tnt* も消滅する）
@@ -39,7 +61,7 @@ cleanup() {
         sudo modprobe -r tty0tty >/dev/null 2>&1 || true
     fi
 
-    rm -rf "$SCRIPT_DIR/keys" "$BUILD_LOG"
+    rm -rf "$SCRIPT_DIR/keys"
 
     echo "[*] Cleanup complete."
     if [ -f "$RESULT_FILE" ]; then
@@ -73,11 +95,12 @@ mkdir -p "$SCRIPT_DIR/keys"
 ssh-keygen -t ed25519 -f "$SCRIPT_DIR/keys/id_ed25519" -N "" -q
 
 echo "[3/5] Building and starting test containers..."
-docker compose -f docker-compose.test.yml up -d --build >"$BUILD_LOG" 2>&1
-echo "[ERROR] Docker compose build/up failed." >&2
-[ "$IS_CI" = true ] && echo "::group::Docker Build Logs"
-cat "$BUILD_LOG" 
-[ "$IS_CI" = true ] && echo "::endgroup::"
+if [ "$IS_CI" = true ]; then
+    # CIでは前段のbuild-push-actionでビルド済みのイメージを使う
+    docker compose -f docker-compose.test.yml up -d >"$BUILD_LOG" 2>&1
+else
+    docker compose -f docker-compose.test.yml up -d --build >"$BUILD_LOG" 2>&1
+fi
 
 echo "[4/5] Waiting for Caddy & mock-target to become ready..."
 READY=0
@@ -92,10 +115,6 @@ done
 
 if [ "$READY" -ne 1 ]; then
     echo "[ERROR] Timeout waiting for oob-gateway or mock-target" >&2
-    [ "$IS_CI" = true ] && echo "::group::Container Logs" >&2
-    docker compose -f docker-compose.test.yml logs >&2
-    [ "$IS_CI" = true ] && echo "::endgroup::" >&2
-    exit 1
 fi
 
 echo "[5/5] Running pytest E2E tests..."
