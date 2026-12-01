@@ -1,22 +1,26 @@
-name: Daily Build, Test, and Push to GHCR
+name: Build, Test, and Push to GHCR
 
 on:
   schedule:
     # 毎日 日本時間 04:00 (UTC 19:00) に自動実行
     - cron: '0 19 * * *'
   push:
-    branches: [main]
+    branches: ['**']
+    paths-ignore:
+      - '*.md'
+      - 'docs/**'
   pull_request:
+    paths-ignore:
+      - '*.md'
+      - 'docs/**'
   workflow_dispatch: # 手動で今すぐ実行したいとき用
-
 env:
   REGISTRY: ghcr.io
-  # リポジトリ名が自動で小文字で入ります
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
   # ==========================================
-  # 1. E2E テストジョブ (既存の共通スクリプトを実行)
+  # 1. E2E テストジョブ (全イベントで実行)
   # ==========================================
   e2e-test:
     runs-on: ubuntu-latest
@@ -49,11 +53,10 @@ jobs:
         run: bash ./tests/run-tests.sh
 
   # ==========================================
-  # 2. ビルド＆GHCRプッシュ (テスト成功時のみ実行)
+  # 2. ビルド＆GHCRプッシュ (PR時はスキップし、push/定期実行時のみ公開)
   # ==========================================
   build-and-push:
     needs: e2e-test
-    # PR時はプッシュせず、定期実行・mainへのpush・手動実行のときだけプッシュ
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
@@ -62,6 +65,9 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -73,13 +79,39 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Generate version tag (vYYYYMMDD-run_number)
+      - name: Generate Docker image tags
         id: version
         run: |
-          DATE_JST=$(TZ='Asia/Tokyo' date +'%Y%m%d')
-          TAG="v${DATE_JST}-${{ github.run_number }}"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "Generated tag: ${TAG}"
+          FULL_IMAGE="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}"
+          SHORT_SHA=$(git rev-parse --short=7 HEAD)
+
+          if [ "${{ github.ref }}" == "refs/heads/main" ]; then
+            # v(num).(num) 形式のタグからバージョン順で最新のものを取得（無ければ v0.0）
+            BASE_VER=$(git tag -l 'v[0-9]*.[0-9]*' | grep -E '^v[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
+            if [ -z "$BASE_VER" ]; then
+              BASE_VER="v0.0"
+            fi
+
+            DATE_JST=$(TZ='Asia/Tokyo' date +'%Y%m%d')
+            MAIN_TAG="${BASE_VER}-${DATE_JST}-${{ github.run_number }}"
+
+            {
+              echo "tags<<EOF"
+              echo "${FULL_IMAGE}:${MAIN_TAG}"
+              echo "${FULL_IMAGE}:latest"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+            echo "Generated main tags: ${MAIN_TAG}, latest"
+
+          else
+            # トピックブランチ用: (branch).(hash) ※スラッシュ等の記号はハイフンに置換
+            RAW_BRANCH="${GITHUB_REF_NAME}"
+            SAFE_BRANCH=$(echo "$RAW_BRANCH" | sed 's/[^a-zA-Z0-9._-]/-/g')
+            BRANCH_TAG="${SAFE_BRANCH}.${SHORT_SHA}"
+
+            echo "tags=${FULL_IMAGE}:${BRANCH_TAG}" >> "$GITHUB_OUTPUT"
+            echo "Generated branch tag: ${BRANCH_TAG}"
+          fi
 
       - name: Build and push Docker image
         uses: docker/build-push-action@v6
@@ -87,29 +119,29 @@ jobs:
           context: .
           push: true
           pull: true
-          # マルチアーキテクチャ対応（ラズパイ等のARM64と通常のx86_64の両方で使えるようにする場合）
-          # ビルド時間を短縮したい場合は platforms 行を削除してください
           platforms: linux/amd64,linux/arm64
-          tags: |
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.tag }}
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+          tags: ${{ steps.version.outputs.tags }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
       # ==========================================
-      # 3. 古いイメージのクリーンアップ (直近10件を保持)
+      # 3. 古いイメージのクリーンアップ (mainビルド時のみ実行・直近30件を保持)
       # ==========================================
       - name: Delete old GHCR image versions
+        if: github.ref == 'refs/heads/main'
         uses: actions/delete-package-versions@v5
         with:
           package-name: ${{ github.event.repository.name }}
           package-type: 'container'
-          min-versions-to-keep: 20
+          min-versions-to-keep: 30
           delete-only-untagged-versions: 'false'
 
+  # ==========================================
+  # 4. リポジトリの自動停止防止 (mainの定期実行等の時だけ更新)
+  # ==========================================
   keep-alive:
     needs: build-and-push
-    if: always()
+    if: always() && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
