@@ -5,12 +5,15 @@ on:
     # 毎日 日本時間 04:00 (UTC 19:00) に自動実行
     - cron: '0 19 * * *'
   push:
-    # main および全トピックブランチのpushで実行
     branches: ['**']
+    paths-ignore:
+      - '*.md'
+      - 'docs/**'
   pull_request:
-    # 外部ForkからのPRでもE2Eテストだけは実行して合否を判定する
+    paths-ignore:
+      - '*.md'
+      - 'docs/**'
   workflow_dispatch: # 手動で今すぐ実行したいとき用
-
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
