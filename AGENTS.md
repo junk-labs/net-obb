@@ -10,8 +10,8 @@ When modifying, refactoring, or generating code in this repository, you MUST obe
    - Do NOT introduce Python, Node.js, Go, Perl, `jq`, `yq`, or any database into `Dockerfile`.
    - Everything in `entrypoint.sh` MUST remain pure `bash` using standard coreutils (`sed`, `awk`, `tr`, `grep`).
 2. **NO Frontend Frameworks or Complex UI**:
-   - Do NOT extract the portal HTML into separate CSS/JS files or add frontend libraries.
-   - Keep the portal page as minimal inline HTML inside `entrypoint.sh`.
+   - Do NOT add frontend frameworks, build steps, bundlers, or external UI libraries (e.g., React, Vue, Tailwind).
+   - Keep the portal page as lightweight, dependency-free static HTML/CSS/JS.
 3. **NO Feature Creep**:
    - Do NOT add multi-user authentication, RBAC, audit logging databases, metrics exporters (Prometheus), or REST APIs.
    - Do NOT add offline tarball bundling scripts.

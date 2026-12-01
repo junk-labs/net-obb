@@ -3,7 +3,6 @@
 > **Note for Humans (and their AI Assistants):**
 > Please read [`AGENTS.md`](./AGENTS.md) carefully before submitting a PR. Whether you write code by hand or use an AI coding agent, **you are responsible for understanding, reviewing, and keeping every single line of your diff minimal.** Unreviewed AI-generated massive patches will be closed without reading.
 
-
 Thank you for your interest in **NetOOB**!
 Before opening an issue or submitting a pull request, please read our core philosophy carefully.
 
@@ -23,6 +22,7 @@ We strictly reject pull requests and feature requests that add complexity, exter
 
 ### What IS Welcome
 * Bug fixes in `entrypoint.sh` (POSIX/Bash edge cases, quoting, signal handling).
+* **Lightweight wrapper flags/options** for already-bundled `.deb` packages (e.g., enabling native `ser2net` logging or `ttyd` flags via simple config/env tweaks without adding dependencies).
 * Image size reductions or minimal, non-intrusive security improvements in `Dockerfile` without breaking existing functionality.
 * Documentation fixes and typo corrections in `README.md` / `README.en.md`.
 
@@ -45,4 +45,4 @@ If you want heavy enterprise features, **fork the repository** and build your ow
 * 提供されていない言語への翻訳やローカライズ可能な仕組みの導入
 * 極端なエッジケースへの過剰な防御処理や、AI丸投げによる巨大な差分（読めないPR）
 
-バグ修正や `Dockerfile` のさらなる軽量化、ドキュメントの誤字修正のみ歓迎します。多機能なものが欲しい場合は、ぜひ **Fork** してご自身のプロジェクトとして育ててください。
+バグ修正や `Dockerfile` のさらなる軽量化、ドキュメントの誤字修正に加え、 **すでにコンテナに同梱している `.deb` パッケージの設定変更・オプション渡しだけで実現できる範囲の軽いラッパー機能追加** のみ歓迎します。多機能なものが欲しい場合は、ぜひ **Fork** してご自身のプロジェクトとして育ててください。
