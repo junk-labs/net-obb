@@ -85,7 +85,7 @@ jobs:
           FULL_IMAGE="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}"
           SHORT_SHA=$(git rev-parse --short=7 HEAD)
 
-          if [ "${{ github.ref }}" == "refs/heads/main" ]; then
+          if [ "${{ github.ref }}" == "refs/heads/master" ]; then
             # v(num).(num) 形式のタグからバージョン順で最新のものを取得（無ければ v0.0）
             BASE_VER=$(git tag -l 'v[0-9]*.[0-9]*' | grep -E '^v[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
             if [ -z "$BASE_VER" ]; then
@@ -128,7 +128,7 @@ jobs:
       # 3. 古いイメージのクリーンアップ (mainビルド時のみ実行・直近30件を保持)
       # ==========================================
       - name: Delete old GHCR image versions
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/master'
         uses: actions/delete-package-versions@v5
         with:
           package-name: ${{ github.event.repository.name }}
@@ -141,7 +141,7 @@ jobs:
   # ==========================================
   keep-alive:
     needs: build-and-push
-    if: always() && github.ref == 'refs/heads/main'
+    if: always() && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     permissions:
       contents: write
