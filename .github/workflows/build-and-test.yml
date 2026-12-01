@@ -5,24 +5,36 @@ on:
     # 毎日 日本時間 04:00 (UTC 19:00) に自動実行
     - cron: '0 19 * * *'
   push:
+    # master、全トピックブランチ、およびバージョンタグ(v*.*)のpushで実行
     branches: ['**']
+    tags:
+      - 'v[0-9]*.[0-9]*'
+    # ルート直下のMarkdownとdocs配下のみの変更時はCIをスキップ
     paths-ignore:
       - '*.md'
       - 'docs/**'
   pull_request:
+    # 外部ForkからのPRでもE2Eテストだけは実行して合否を判定する
     paths-ignore:
       - '*.md'
       - 'docs/**'
   workflow_dispatch: # 手動で今すぐ実行したいとき用
+
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
   # ==========================================
-  # 1. E2E テストジョブ (全イベントで実行)
+  # 1. E2E テストジョブ
   # ==========================================
   e2e-test:
+    # masterへのpushかつコミットメッセージに '#' (PR番号など) が含まれる場合はスキップ
+    # (トピックブランチpush、v*.*タグpush、定期実行、手動実行はすべて通す)
+    if: >-
+      !(github.event_name == 'push' &&
+        github.ref == 'refs/heads/master' &&
+        contains(github.event.head_commit.message, '#'))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -35,7 +47,6 @@ jobs:
           pull: true
           tags: ${{ env.IMAGE_NAME }}:test
           cache-from: type=gha
-          cache-to: type=gha,mode=max
 
       - name: Setup Python & Playwright
         uses: actions/setup-python@v5
@@ -53,7 +64,7 @@ jobs:
         run: bash ./tests/run-tests.sh
 
   # ==========================================
-  # 2. ビルド＆GHCRプッシュ (PR時はスキップし、push/定期実行時のみ公開)
+  # 2. ビルド＆GHCRプッシュ (PR時はスキップし、push/タグ/定期実行時のみ公開)
   # ==========================================
   build-and-push:
     needs: e2e-test
@@ -62,6 +73,8 @@ jobs:
     permissions:
       contents: read
       packages: write # GHCR への書き込み権限
+    outputs:
+      main_tag: ${{ steps.version.outputs.main_tag }}
 
     steps:
       - uses: actions/checkout@v4
@@ -79,39 +92,53 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Generate Docker image tags
+      - name: Generate Docker image tags & OCI labels
         id: version
         run: |
           FULL_IMAGE="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}"
           SHORT_SHA=$(git rev-parse --short=7 HEAD)
+          HEAD_MSG=$(git log -1 --pretty=format:"%s")
+          CREATED_AT=$(TZ='Asia/Tokyo' date --iso-8601=seconds)
 
-          if [ "${{ github.ref }}" == "refs/heads/master" ]; then
+          # master ブランチ、または v*.* タグの push 時は本番リリース扱い
+          if [ "${{ github.ref }}" == "refs/heads/master" ] || [[ "${{ github.ref }}" == refs/tags/v* ]]; then
             # v(num).(num) 形式のタグからバージョン順で最新のものを取得（無ければ v0.0）
             BASE_VER=$(git tag -l 'v[0-9]*.[0-9]*' | grep -E '^v[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
-            if [ -z "$BASE_VER" ]; then
-              BASE_VER="v0.0"
-            fi
+            [ -z "$BASE_VER" ] && BASE_VER="v0.0"
 
             DATE_JST=$(TZ='Asia/Tokyo' date +'%Y%m%d')
-            MAIN_TAG="${BASE_VER}-${DATE_JST}-${{ github.run_number }}"
+            IMG_VER="${BASE_VER}-${DATE_JST}-${{ github.run_number }}"
 
+            echo "main_tag=${IMG_VER}" >> "$GITHUB_OUTPUT"
             {
               echo "tags<<EOF"
-              echo "${FULL_IMAGE}:${MAIN_TAG}"
+              echo "${FULL_IMAGE}:${IMG_VER}"
               echo "${FULL_IMAGE}:latest"
               echo "EOF"
             } >> "$GITHUB_OUTPUT"
-            echo "Generated main tags: ${MAIN_TAG}, latest"
+            echo "Generated release tags: ${IMG_VER}, latest"
 
           else
             # トピックブランチ用: (branch).(hash) ※スラッシュ等の記号はハイフンに置換
             RAW_BRANCH="${GITHUB_REF_NAME}"
             SAFE_BRANCH=$(echo "$RAW_BRANCH" | sed 's/[^a-zA-Z0-9._-]/-/g')
-            BRANCH_TAG="${SAFE_BRANCH}.${SHORT_SHA}"
+            IMG_VER="${SAFE_BRANCH}.${SHORT_SHA}"
 
-            echo "tags=${FULL_IMAGE}:${BRANCH_TAG}" >> "$GITHUB_OUTPUT"
-            echo "Generated branch tag: ${BRANCH_TAG}"
+            echo "tags=${FULL_IMAGE}:${IMG_VER}" >> "$GITHUB_OUTPUT"
+            echo "Generated branch tag: ${IMG_VER}"
           fi
+
+          # GHCRのパッケージ画面や docker inspect で見られるスマートなOCIラベル
+          {
+            echo "labels<<EOF"
+            echo "org.opencontainers.image.title=NetOOB"
+            echo "org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}"
+            echo "org.opencontainers.image.version=${IMG_VER}"
+            echo "org.opencontainers.image.revision=${{ github.sha }}"
+            echo "org.opencontainers.image.created=${CREATED_AT}"
+            echo "org.opencontainers.image.description=Built from ${SHORT_SHA}: ${HEAD_MSG}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Build and push Docker image
         uses: docker/build-push-action@v6
@@ -121,14 +148,15 @@ jobs:
           pull: true
           platforms: linux/amd64,linux/arm64
           tags: ${{ steps.version.outputs.tags }}
+          labels: ${{ steps.version.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
       # ==========================================
-      # 3. 古いイメージのクリーンアップ (mainビルド時のみ実行・直近30件を保持)
+      # 3. 古いイメージのクリーンアップ (本番ビルド時のみ実行・直近30件を保持)
       # ==========================================
       - name: Delete old GHCR image versions
-        if: github.ref == 'refs/heads/master'
+        if: github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')
         uses: actions/delete-package-versions@v5
         with:
           package-name: ${{ github.event.repository.name }}
@@ -137,19 +165,69 @@ jobs:
           delete-only-untagged-versions: 'false'
 
   # ==========================================
-  # 4. リポジトリの自動停止防止 (mainの定期実行等の時だけ更新)
+  # 4. Keep-Alive 兼 嫌がらせ級の生パッケージログ投下所 (本番ビルド時のみ)
   # ==========================================
   keep-alive:
     needs: build-and-push
-    if: always() && github.ref == 'refs/heads/master'
+    if: always() && needs.build-and-push.result == 'success' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      packages: read
     steps:
       - uses: actions/checkout@v4
-      - name: Update heartbeat tag
+        with:
+          fetch-depth: 10
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Inspect image & dump raw logs into heartbeat tag
+        env:
+          FULL_IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          RELEASE_TAG: ${{ needs.build-and-push.outputs.main_tag }}
         run: |
+          docker pull "${FULL_IMAGE}:${RELEASE_TAG}"
+
+          # 主要バイナリの生バージョン出力
+          BIN_VERSIONS=$(docker run --rm --entrypoint bash "${FULL_IMAGE}:${RELEASE_TAG}" -c '
+            cat /etc/os-release
+            echo "---"
+            caddy version 2>&1 || true
+            ttyd --version 2>&1 || true
+            ser2net -v 2>&1 || true
+            ssh -V 2>&1 || true
+          ')
+
+          # 嫌がらせレベルの全debパッケージ生一覧 (dpkg -l)
+          RAW_DPKG=$(docker run --rm --entrypoint dpkg "${FULL_IMAGE}:${RELEASE_TAG}" -l)
+
+          NOW_JST=$(TZ='Asia/Tokyo' date +'%Y-%m-%d %H:%M:%S JST')
+          HEAD_INFO=$(git log -1 --pretty=format:"%h %s")
+          RECENT_LOG=$(git log -n 5 --pretty=format:"* %h %s (%ad)" --date=short)
+
+          TAG_MSG=$(cat <<EOF
+          Latest Image: ${RELEASE_TAG} (:latest)
+          Built At: ${NOW_JST}
+          Trigger: ${{ github.event_name }}
+          Head Commit: ${HEAD_INFO}
+
+          === Recent Commits ===
+          ${RECENT_LOG}
+
+          === Binary & OS Raw Dump ===
+          ${BIN_VERSIONS}
+
+          === Full dpkg -l Dump ===
+          ${RAW_DPKG}
+          EOF
+          )
+
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@github.com"
-          git tag -f heartbeat
+          git tag -a -f heartbeat -m "${TAG_MSG}"
           git push -f origin heartbeat
