@@ -231,3 +231,50 @@ jobs:
           git config user.email "github-actions[bot]@github.com"
           git tag -a -f heartbeat -m "${TAG_MSG}"
           git push -f origin heartbeat
+
+          # ------------------------------------------
+          # vX.Y タグが存在する場合のみ、GitHub Release を作成・最新イメージURLで更新
+          # ------------------------------------------
+          if git rev-parse "${BASE_VER}" >/dev/null 2>&1; then
+            PKG_URL="https://github.com{{ github.repository }}/pkgs/container/${{ github.event.repository.name }}"
+
+            REL_NOTES=$(cat <<EOF
+          ### Container Image (Latest Snapshot for \`${BASE_VER}\`)
+
+          \`\`\`bash
+          docker pull ${FULL_IMAGE}:${RELEASE_TAG}
+          # または常に最新を追従する場合:
+          docker pull ${FULL_IMAGE}:latest
+          \`\`\`
+
+          - **GHCR Package Page:** [View all tags on GHCR](${PKG_URL})
+          - **Last Built At:** ${NOW_JST}
+          - **Head Commit:** \`${HEAD_INFO}\`
+
+          ### Recent Commits
+          ${RECENT_LOG}
+
+          <details>
+          <summary>Binary & OS Raw Dump</summary>
+
+          \`\`\`text
+          ${BIN_VERSIONS}
+          \`\`\`
+
+          </details>
+          EOF
+            )
+
+            if gh release view "${BASE_VER}" >/dev/null 2>&1; then
+              gh release edit "${BASE_VER}" \
+                --title "${BASE_VER} (Latest: ${RELEASE_TAG})" \
+                --notes "${REL_NOTES}" \
+                --prerelease=false
+            else
+              gh release create "${BASE_VER}" \
+                --title "${BASE_VER} (Latest: ${RELEASE_TAG})" \
+                --notes "${REL_NOTES}" \
+                --prerelease=false
+            fi
+          fi
+
