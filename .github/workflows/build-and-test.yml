@@ -30,7 +30,6 @@ jobs:
   # ==========================================
   e2e-test:
     # masterへのpushかつコミットメッセージに '#' (PR番号など) が含まれる場合はスキップ
-    # (トピックブランチpush、v*.*タグpush、定期実行、手動実行はすべて通す)
     if: >-
       !(github.event_name == 'push' &&
         github.ref == 'refs/heads/master' &&
@@ -72,8 +71,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write # GHCR への書き込み権限
+      packages: write
     outputs:
+      base_ver: ${{ steps.version.outputs.base_ver }}
       main_tag: ${{ steps.version.outputs.main_tag }}
 
     steps:
@@ -92,23 +92,24 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Generate Docker image tags & OCI labels
+      - name: Generate Docker image tags, labels & annotations
         id: version
         run: |
           FULL_IMAGE="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}"
           SHORT_SHA=$(git rev-parse --short=7 HEAD)
           HEAD_MSG=$(git log -1 --pretty=format:"%s")
           CREATED_AT=$(TZ='Asia/Tokyo' date --iso-8601=seconds)
+          DESC="Built from ${SHORT_SHA}: ${HEAD_MSG}"
 
           # master ブランチ、または v*.* タグの push 時は本番リリース扱い
           if [ "${{ github.ref }}" == "refs/heads/master" ] || [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-            # v(num).(num) 形式のタグからバージョン順で最新のものを取得（無ければ v0.0）
             BASE_VER=$(git tag -l 'v[0-9]*.[0-9]*' | grep -E '^v[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
             [ -z "$BASE_VER" ] && BASE_VER="v0.0"
 
             DATE_JST=$(TZ='Asia/Tokyo' date +'%Y%m%d')
             IMG_VER="${BASE_VER}-${DATE_JST}-${{ github.run_number }}"
 
+            echo "base_ver=${BASE_VER}" >> "$GITHUB_OUTPUT"
             echo "main_tag=${IMG_VER}" >> "$GITHUB_OUTPUT"
             {
               echo "tags<<EOF"
@@ -119,7 +120,6 @@ jobs:
             echo "Generated release tags: ${IMG_VER}, latest"
 
           else
-            # トピックブランチ用: (branch).(hash) ※スラッシュ等の記号はハイフンに置換
             RAW_BRANCH="${GITHUB_REF_NAME}"
             SAFE_BRANCH=$(echo "$RAW_BRANCH" | sed 's/[^a-zA-Z0-9._-]/-/g')
             IMG_VER="${SAFE_BRANCH}.${SHORT_SHA}"
@@ -128,7 +128,7 @@ jobs:
             echo "Generated branch tag: ${IMG_VER}"
           fi
 
-          # GHCRのパッケージ画面や docker inspect で見られるスマートなOCIラベル
+          # 子イメージ用 OCI ラベル
           {
             echo "labels<<EOF"
             echo "org.opencontainers.image.title=NetOOB"
@@ -136,7 +136,19 @@ jobs:
             echo "org.opencontainers.image.version=${IMG_VER}"
             echo "org.opencontainers.image.revision=${{ github.sha }}"
             echo "org.opencontainers.image.created=${CREATED_AT}"
-            echo "org.opencontainers.image.description=Built from ${SHORT_SHA}: ${HEAD_MSG}"
+            echo "org.opencontainers.image.description=${DESC}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+          # マルチarch親マニフェスト用 OCI アノテーション (GHCRのDescription表示に必須)
+          {
+            echo "annotations<<EOF"
+            echo "index:org.opencontainers.image.title=NetOOB"
+            echo "index:org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}"
+            echo "index:org.opencontainers.image.version=${IMG_VER}"
+            echo "index:org.opencontainers.image.revision=${{ github.sha }}"
+            echo "index:org.opencontainers.image.created=${CREATED_AT}"
+            echo "index:org.opencontainers.image.description=${DESC}"
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
@@ -149,23 +161,53 @@ jobs:
           platforms: linux/amd64,linux/arm64
           tags: ${{ steps.version.outputs.tags }}
           labels: ${{ steps.version.outputs.labels }}
+          annotations: ${{ steps.version.outputs.annotations }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
       # ==========================================
-      # 3. 古いイメージのクリーンアップ (本番ビルド時のみ実行・直近30件を保持)
+      # 3. 古いイメージのクリーンアップ (本番ビルド時のみ実行)
       # ==========================================
-      - name: Delete old GHCR image versions
+      - name: Delete old GHCR image versions (keep ~30 builds)
         if: github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')
         uses: actions/delete-package-versions@v5
         with:
           package-name: ${{ github.event.repository.name }}
           package-type: 'container'
-          min-versions-to-keep: 30
+          min-versions-to-keep: 90
           delete-only-untagged-versions: 'false'
 
+      - name: Garbage collect unreferenced child images (dangling sha256)
+        if: github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FULL_IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_NAME: ${{ github.event.repository.name }}
+        run: |
+          API_BASE="users/${REPO_OWNER}/packages/container/${REPO_NAME}/versions"
+          VERSIONS=$(gh api "${API_BASE}?per_page=100" 2>/dev/null || gh api "orgs/${REPO_OWNER}/packages/container/${REPO_NAME}/versions?per_page=100")
+
+          REFERENCED_DIGESTS=""
+          ALL_TAGS=$(echo "$VERSIONS" | jq -r '.[].metadata.container.tags[]?')
+          for tag in $ALL_TAGS; do
+            DIGESTS=$(docker buildx imagetools inspect "${FULL_IMAGE}:${tag}" --raw 2>/dev/null | jq -r '.manifests[]?.digest // empty')
+            REFERENCED_DIGESTS="${REFERENCED_DIGESTS} ${DIGESTS}"
+          done
+
+          echo "$VERSIONS" | jq -c '.[] | select((.metadata.container.tags | length) == 0)' | while read -r ver; do
+            VER_ID=$(echo "$ver" | jq -r '.id')
+            VER_NAME=$(echo "$ver" | jq -r '.name')
+
+            if [[ "$REFERENCED_DIGESTS" != *"$VER_NAME"* ]]; then
+              echo "Deleting dangling untagged image: ${VER_NAME} (ID: ${VER_ID})"
+              gh api --method DELETE "${API_BASE}/${VER_ID}" 2>/dev/null || \
+                gh api --method DELETE "orgs/${REPO_OWNER}/packages/container/${REPO_NAME}/versions/${VER_ID}"
+            fi
+          done
+
   # ==========================================
-  # 4. Keep-Alive 兼 嫌がらせ級の生パッケージログ投下所 (本番ビルド時のみ)
+  # 4. Keep-Alive 兼 GitHub Release 更新 (本番ビルド時のみ)
   # ==========================================
   keep-alive:
     needs: build-and-push
@@ -178,6 +220,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 10
+          fetch-tags: true
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
@@ -186,14 +229,15 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Inspect image & dump raw logs into heartbeat tag
+      - name: Inspect image, update heartbeat tag & GitHub Release
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           FULL_IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          BASE_VER: ${{ needs.build-and-push.outputs.base_ver }}
           RELEASE_TAG: ${{ needs.build-and-push.outputs.main_tag }}
         run: |
           docker pull "${FULL_IMAGE}:${RELEASE_TAG}"
 
-          # 主要バイナリの生バージョン出力
           BIN_VERSIONS=$(docker run --rm --entrypoint bash "${FULL_IMAGE}:${RELEASE_TAG}" -c '
             cat /etc/os-release
             echo "---"
@@ -203,28 +247,26 @@ jobs:
             ssh -V 2>&1 || true
           ')
 
-          # 嫌がらせレベルの全debパッケージ生一覧 (dpkg -l)
           RAW_DPKG=$(docker run --rm --entrypoint dpkg "${FULL_IMAGE}:${RELEASE_TAG}" -l)
 
           NOW_JST=$(TZ='Asia/Tokyo' date +'%Y-%m-%d %H:%M:%S JST')
           HEAD_INFO=$(git log -1 --pretty=format:"%h %s")
           RECENT_LOG=$(git log -n 5 --pretty=format:"* %h %s (%ad)" --date=short)
 
-          TAG_MSG=$(cat <<EOF
-          Latest Image: ${RELEASE_TAG} (:latest)
-          Built At: ${NOW_JST}
-          Trigger: ${{ github.event_name }}
-          Head Commit: ${HEAD_INFO}
-
-          === Recent Commits ===
-          ${RECENT_LOG}
-
-          === Binary & OS Raw Dump ===
-          ${BIN_VERSIONS}
-
-          === Full dpkg -l Dump ===
-          ${RAW_DPKG}
-          EOF
+          TAG_MSG=$(printf '%s\n' \
+            "Latest Image: ${RELEASE_TAG} (:latest)" \
+            "Built At: ${NOW_JST}" \
+            "Trigger: ${{ github.event_name }}" \
+            "Head Commit: ${HEAD_INFO}" \
+            "" \
+            "=== Recent Commits ===" \
+            "${RECENT_LOG}" \
+            "" \
+            "=== Binary & OS Raw Dump ===" \
+            "${BIN_VERSIONS}" \
+            "" \
+            "=== Full dpkg -l Dump ===" \
+            "${RAW_DPKG}"
           )
 
           git config user.name "github-actions[bot]"
@@ -232,37 +274,33 @@ jobs:
           git tag -a -f heartbeat -m "${TAG_MSG}"
           git push -f origin heartbeat
 
-          # ------------------------------------------
-          # vX.Y タグが存在する場合のみ、GitHub Release を作成・最新イメージURLで更新
-          # ------------------------------------------
           if git rev-parse "${BASE_VER}" >/dev/null 2>&1; then
-            PKG_URL="https://github.com{{ github.repository }}/pkgs/container/${{ github.event.repository.name }}"
+            PKG_URL="https://github.com/${{ github.repository }}/pkgs/container/${{ github.event.repository.name }}"
 
-            REL_NOTES=$(cat <<EOF
-          ### Container Image (Latest Snapshot for \`${BASE_VER}\`)
-
-          \`\`\`bash
-          docker pull ${FULL_IMAGE}:${RELEASE_TAG}
-          # または常に最新を追従する場合:
-          docker pull ${FULL_IMAGE}:latest
-          \`\`\`
-
-          - **GHCR Package Page:** [View all tags on GHCR](${PKG_URL})
-          - **Last Built At:** ${NOW_JST}
-          - **Head Commit:** \`${HEAD_INFO}\`
-
-          ### Recent Commits
-          ${RECENT_LOG}
-
-          <details>
-          <summary>Binary & OS Raw Dump</summary>
-
-          \`\`\`text
-          ${BIN_VERSIONS}
-          \`\`\`
-
-          </details>
-          EOF
+            REL_NOTES=$(printf '%s\n' \
+              "### Container Image (Latest Snapshot for \`${BASE_VER}\`)" \
+              "" \
+              "\`\`\`bash" \
+              "docker pull ${FULL_IMAGE}:${RELEASE_TAG}" \
+              "# または常に最新を追従する場合:" \
+              "docker pull ${FULL_IMAGE}:latest" \
+              "\`\`\`" \
+              "" \
+              "- **GHCR Package Page:** [View all tags on GHCR](${PKG_URL})" \
+              "- **Last Built At:** ${NOW_JST}" \
+              "- **Head Commit:** \`${HEAD_INFO}\`" \
+              "" \
+              "### Recent Commits" \
+              "${RECENT_LOG}" \
+              "" \
+              "<details>" \
+              "<summary>Binary & OS Raw Dump</summary>" \
+              "" \
+              "\`\`\`text" \
+              "${BIN_VERSIONS}" \
+              "\`\`\`" \
+              "" \
+              "</details>"
             )
 
             if gh release view "${BASE_VER}" >/dev/null 2>&1; then
@@ -277,4 +315,3 @@ jobs:
                 --prerelease=false
             fi
           fi
-
