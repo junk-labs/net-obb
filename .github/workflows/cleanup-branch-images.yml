@@ -1,0 +1,42 @@
+name: Cleanup GHCR Images on Branch Delete
+
+on:
+  delete:
+
+jobs:
+  cleanup-ghcr:
+    # ブランチが削除された時だけ実行（タグ削除やmasterは無視）
+    if: github.event.ref_type == 'branch' && github.event.ref != 'master'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Delete branch images from GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RAW_BRANCH: ${{ github.event.ref }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_NAME: ${{ github.event.repository.name }}
+        run: |
+          # ブランチ名をビルド時と同じルールでサニタイズ (例: feat/logging -> feat-logging)
+          SAFE_BRANCH=$(echo "$RAW_BRANCH" | sed 's/[^a-zA-Z0-9._-]/-/g')
+          echo "Deleted branch: ${RAW_BRANCH} (Tag prefix: ${SAFE_BRANCH}.)"
+
+          API_BASE="users/${REPO_OWNER}/packages/container/${REPO_NAME}/versions"
+          VERSIONS=$(gh api "${API_BASE}?per_page=100" 2>/dev/null || gh api "orgs/${REPO_OWNER}/packages/container/${REPO_NAME}/versions?per_page=100")
+
+          echo "$VERSIONS" | jq -c '.[]' | while read -r ver; do
+            VER_ID=$(echo "$ver" | jq -r '.id')
+            TAGS=$(echo "$ver" | jq -r '.metadata.container.tags[]?')
+
+            for tag in $TAGS; do
+              if [[ "$tag" == "${SAFE_BRANCH}."* ]]; then
+                echo "Deleting GHCR image version ID: ${VER_ID} (tag: ${tag})"
+                gh api --method DELETE "${API_BASE}/${VER_ID}" 2>/dev/null || \
+                  gh api --method DELETE "orgs/${REPO_OWNER}/packages/container/${REPO_NAME}/versions/${VER_ID}"
+                break
+              fi
+            done
+          done
