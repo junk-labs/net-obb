@@ -1,0 +1,126 @@
+name: Cleanup GHCR Images
+
+on:
+  workflow_dispatch:
+    inputs:
+      package_name:
+        description: '削除対象のパッケージ名（例: my-app や my-repo/worker）※誤爆防止のため必須入力'
+        required: true
+        type: string
+      dry_run:
+        description: 'Dry run (trueの場合は削除せず対象ログのみ出力)'
+        required: true
+        type: boolean
+        default: true
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+      contents: read
+
+    env:
+      # 組織(Org)リポジトリの場合は /users/ を /orgs/ に変更してください
+      OWNER_TYPE: users
+      OWNER: ${{ github.repository_owner }}
+      PACKAGE_NAME: ${{ inputs.package_name }}
+      DRY_RUN: ${{ inputs.dry_run }}
+      # 残すタグの正規表現（v+数字で始まるタグ、または latest）
+      KEEP_REGEX: '^(v[0-9]|latest$)'
+
+    steps:
+      - name: Cleanup untagged and non-semver GHCR versions
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          # スラッシュを含むパッケージ名(repo/app等)に対応するためURLエンコード
+          ENCODED_PKG=$(jq -rn --arg v "$PACKAGE_NAME" '$v|@uri')
+          # GHCR Registry APIは小文字である必要があるため変換
+          LOWER_OWNER=$(echo "$OWNER" | tr '[:upper:]' '[:lower:]')
+          LOWER_PKG=$(echo "$PACKAGE_NAME" | tr '[:upper:]' '[:lower:]')
+
+          echo "Target Package: $LOWER_OWNER/$LOWER_PKG (Dry Run: $DRY_RUN)"
+
+          # 1. 全バージョン一覧を取得（パッケージが存在しない・権限がない場合はここで停止）
+          VERSIONS=$(gh api --paginate "/$OWNER_TYPE/$OWNER/packages/container/$ENCODED_PKG/versions")
+
+          # =================================================================
+          # フェーズ1: KEEP_REGEX に一致しないタグ付きバージョンの削除
+          # =================================================================
+          echo "=== Phase 1: Checking non-kept tagged versions ==="
+          DELETE_IDS=$(echo "$VERSIONS" | jq -r --arg regex "$KEEP_REGEX" '
+            .[] |
+            select((.metadata.container.tags | length) > 0) |
+            select([.metadata.container.tags[] | test($regex)] | any | not) |
+            .id
+          ')
+
+          for id in $DELETE_IDS; do
+            TAGS=$(echo "$VERSIONS" | jq -r ".[] | select(.id == $id) | .metadata.container.tags | join(\", \")")
+            if [ "$DRY_RUN" = "true" ]; then
+              echo "[DRY-RUN] Would delete tagged version ID: $id (Tags: $TAGS)"
+            else
+              echo "Deleting tagged version ID: $id (Tags: $TAGS)"
+              gh api --method DELETE "/$OWNER_TYPE/$OWNER/packages/container/$ENCODED_PKG/versions/$id"
+            fi
+          done
+
+          # =================================================================
+          # フェーズ2: 生き残ったタグから参照されていないタグなしイメージの削除
+          # =================================================================
+          echo "=== Phase 2: Resolving referenced digests for remaining tags ==="
+          
+          # 最新の一覧を再取得
+          VERSIONS=$(gh api --paginate "/$OWNER_TYPE/$OWNER/packages/container/$ENCODED_PKG/versions")
+
+          # 残すタグ名の一覧を取得
+          KEEP_TAGS=$(echo "$VERSIONS" | jq -r --arg regex "$KEEP_REGEX" '
+            .[] | .metadata.container.tags[] | select(test($regex))
+          ' | sort -u)
+
+          # GHCRのRegistry API用トークンを取得
+          TOKEN=$(curl -s -u "$LOWER_OWNER:$GH_TOKEN" "https://ghcr.io" | jq -r .token)
+
+          REFERENCED_DIGESTS=""
+          for tag in $KEEP_TAGS; do
+            echo "Inspecting manifest for tag: $tag"
+            MANIFEST=$(curl -s -H "Authorization: Bearer $TOKEN" \
+              -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
+              "https://ghcr.io")
+
+            # マルチアーチ(Index/Manifest List)の場合、配下のアーキテクチャ別digestを抽出
+            CHILD_DIGESTS=$(echo "$MANIFEST" | jq -r '.manifests[]?.digest // empty')
+            if [ -n "$CHILD_DIGESTS" ]; then
+              REFERENCED_DIGESTS="$REFERENCED_DIGESTS"$'\n'"$CHILD_DIGESTS"
+            fi
+          done
+
+          # タグなしバージョンのうち、REFERENCED_DIGESTSに含まれないものを抽出
+          UNTAGGED_ITEMS=$(echo "$VERSIONS" | jq -c '
+            .[] |
+            select((.metadata.container.tags | length) == 0) |
+            {id: .id, name: .name}
+          ')
+
+          echo "=== Phase 3: Checking orphaned untagged versions ==="
+          echo "$UNTAGGED_ITEMS" | while read -r item; do
+            [ -z "$item" ] && continue
+            ID=$(echo "$item" | jq -r .id)
+            DIGEST=$(echo "$item" | jq -r .name)
+
+            if echo "$REFERENCED_DIGESTS" | grep -qF "$DIGEST"; then
+              echo "Keeping referenced child image: $DIGEST (ID: $ID)"
+            else
+              if [ "$DRY_RUN" = "true" ]; then
+                echo "[DRY-RUN] Would delete orphaned untagged version ID: $ID ($DIGEST)"
+              else
+                echo "Deleting orphaned untagged version ID: $ID ($DIGEST)"
+                gh api --method DELETE "/$OWNER_TYPE/$OWNER/packages/container/$ENCODED_PKG/versions/$ID"
+              fi
+            fi
+          done
+
+          echo "Cleanup finished!"
